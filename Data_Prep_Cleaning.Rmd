@@ -1,0 +1,148 @@
+---
+title: "Data_Prep_Cleaning"
+author: "QD"
+date: "2024-01-03"
+output: html_document
+---
+
+## Load libraries
+```{r}
+library(tidyverse)
+library(phyloseq)
+library(microViz)
+library(readxl)
+library(here)
+library(SIAMCAT)
+library(microbiome)
+library(vegan)
+library(ggembl)
+library(lme4)
+library(lmerTest)
+library(ggpubr)
+library(ggquantileplot)
+```
+
+## Load mOTU profiles. Note that for now the file with corrupted reverse read (mgshot_S9448Nr151) is not in there at all, but there is nothing that can be done to save that file anymore it seems. Double-check this though! Update: This is all fixed now!
+```{r}
+mOTU_profiles_Grundler_2024 <- readRDS(here("Profiles", "Grundler_2024_res_mOTUs.rds")) %>% as.data.frame() %>% rownames_to_column('taxon') %>% pivot_longer(-taxon) %>% rename(sampleID = name, Counts = value) 
+
+mOTU_profiles_Grundler_2024$sampleID <- gsub("mgshot_", "", mOTU_profiles_Grundler_2024$sampleID)
+
+mOTU_profiles_Grundler_2024_combined <- mOTU_profiles_Grundler_2024 %>% pivot_wider(names_from = sampleID, values_from = Counts) %>% column_to_rownames("taxon") %>% as.matrix()
+```
+
+## Taxonomy table construction
+```{r}
+unassigned_cat <- t(as.data.frame(rep(c("unassigned"), each = 8))) %>% as.data.frame() %>% dplyr::rename(Kingdom = 1, Phylum = 2, Class = 3 , Order = 4, Family = 5, Genus = 6, Species = 7, mOTU_number = 8)
+mOTU_profiles_Grundler_2024_taxonomy <- as.data.frame(rownames(mOTU_profiles_Grundler_2024_combined)) %>% rename("Full_taxonomy" =  1)
+mOTU_profiles_Grundler_2024_taxonomy <- mOTU_profiles_Grundler_2024_taxonomy %>% filter(Full_taxonomy != "unassigned") %>% tidyr::separate_wider_delim(Full_taxonomy, "|", names = c("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species", "mOTU_number")) %>% add_row(unassigned_cat)
+## Now add back in the full mOTUs name for proper matching
+mOTU_profiles_Grundler_2024_taxonomy <- mOTU_profiles_Grundler_2024_taxonomy %>% mutate(full_mOTUs_name = rownames(mOTU_profiles_Grundler_2024_combined)) %>% column_to_rownames(var = "full_mOTUs_name") %>% as.matrix()
+```
+
+## Load metadata
+```{r}
+Grundler_2024_metadata <- read_xlsx(here("Metadata", "S9448_V2.xlsx"))
+Grundler_2024_metadata <- as.data.frame(Grundler_2024_metadata)
+
+## Load metadata which includes the arm each participant is part of and all clinical variables.
+Grundler_2024_metadata_additional <- read_xlsx(here("Metadata", "Fastreset_microbiota_metadata.xlsx"))
+Grundler_2024_metadata_complete <- Grundler_2024_metadata %>% select(1:3) %>% left_join(Grundler_2024_metadata_additional %>% select(-2), by = "CeGaT ID")
+
+colnames(Grundler_2024_metadata_complete) <- gsub(" ", "_", colnames(Grundler_2024_metadata_complete))
+rownames(Grundler_2024_metadata_complete) <- Grundler_2024_metadata_complete$CeGaT_ID
+metadata_full_taxonomy_Grundler_2024_ps <- phyloseq::sample_data(Grundler_2024_metadata_complete)
+```
+
+## Construct phyloseq
+```{r}
+class(mOTU_profiles_Grundler_2024_combined) <- "numeric"
+OTU_Grundler_2024 <- otu_table(mOTU_profiles_Grundler_2024_combined, taxa_are_rows = TRUE)
+TAX_Grundler_2024 <- tax_table(mOTU_profiles_Grundler_2024_taxonomy)
+
+Grundler_2024_tax_ps <- phyloseq(OTU_Grundler_2024, TAX_Grundler_2024, metadata_full_taxonomy_Grundler_2024_ps)
+
+## Remove the individual for the case study, which has TF in it's external ID
+Grundler_2024_tax_ps <- Grundler_2024_tax_ps %>% ps_filter(str_detect(External_ID, "TF", negate = TRUE))
+
+## Make a phyloseq object with unassigned counts removed for diversity analyses
+remove_unassigned <- "unassigned"
+Grundler_2024_tax_ps_unassigned_removed <- Grundler_2024_tax_ps
+Grundler_2024_tax_ps_unassigned_removed@otu_table <- Grundler_2024_tax_ps_unassigned_removed@otu_table[!rownames(Grundler_2024_tax_ps_unassigned_removed@otu_table) %in% remove_unassigned, ]
+
+## Make rel abundance phyloseq, this should still include the unassigned category for rel abundance calculations!
+Grundler_2024_tax_ps_rel_abun <- microbiome::transform(Grundler_2024_tax_ps, "compositional")
+
+## Now remove the "unassigned category"
+Grundler_2024_tax_ps_rel_abun@otu_table <- Grundler_2024_tax_ps_rel_abun@otu_table[!rownames(Grundler_2024_tax_ps_rel_abun@otu_table) %in% remove_unassigned, ]
+Grundler_2024_tax_ps_rel_abun@tax_table <- Grundler_2024_tax_ps_rel_abun@tax_table[!rownames(Grundler_2024_tax_ps_rel_abun@tax_table) %in% remove_unassigned, ]
+```
+
+## Load CAZy profiles
+```{r}
+CAZy_Grundler_2024 <- read_delim(here("Profiles","Grundler_2024_collated.feature.combined_rpkm.txt.gz"))
+CAZy_Grundler_2024 <- CAZy_Grundler_2024 %>% filter(feature != "total_reads" & feature != "filtered_reads" & feature != "category") %>% mutate_if(is.numeric , replace_na, replace = 0) %>% column_to_rownames("feature") %>% as.matrix()
+colnames(CAZy_Grundler_2024) <- gsub("mgshot_", "", colnames(CAZy_Grundler_2024))
+CAZy_Grundler_2024_otu_table <- otu_table(CAZy_Grundler_2024, taxa_are_rows = TRUE)
+
+CAZy_Grundler_2024_ps <- phyloseq(CAZy_Grundler_2024_otu_table, metadata_full_taxonomy_Grundler_2024_ps)
+## Remove the individual for the case study, which has TF in it's external ID
+CAZy_Grundler_2024_ps <- CAZy_Grundler_2024_ps %>% ps_filter(str_detect(External_ID, "TF", negate = TRUE))
+```
+## Load mOTU profiles from Ducarmon_2024
+```{r}
+mOTU_profiles_Mesnage_2023 <- readRDS(here("Profiles", "Mesnage_2023_res_mOTUs.rds")) %>% as.data.frame() %>% rownames_to_column('taxon') %>% pivot_longer(-taxon) %>% rename(sampleID = name, Counts = value)
+
+mOTU_profiles_Mesnage_2023_combined <- mOTU_profiles_Mesnage_2023 %>% mutate(sampleID_new = str_remove(sampleID,".singles")) %>% group_by(taxon, sampleID_new) %>% mutate(Counts = sum(Counts)) %>% ungroup() %>% select(-sampleID) %>% distinct() %>% pivot_wider(names_from = sampleID_new, values_from = Counts) %>% column_to_rownames("taxon") %>% as.matrix()
+
+## Construct taxonomy table
+
+unassigned_cat <- t(as.data.frame(rep(c("unassigned"), each = 8))) %>% as.data.frame() %>% dplyr::rename(Kingdom = 1, Phylum = 2, Class = 3 , Order = 4, Family = 5, Genus = 6, Species = 7, mOTU_number = 8)
+mOTU_profiles_Mesnage_2023_taxonomy <- as.data.frame(rownames(mOTU_profiles_Mesnage_2023_combined)) %>% rename("Full_taxonomy" =  1)
+mOTU_profiles_Mesnage_2023_taxonomy <- mOTU_profiles_Mesnage_2023_taxonomy %>% filter(Full_taxonomy != "unassigned") %>% tidyr::separate_wider_delim(Full_taxonomy, "|", names = c("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species", "mOTU_number")) %>% add_row(unassigned_cat)
+## Now add back in the full mOTUs name for proper matching
+mOTU_profiles_Mesnage_2023_taxonomy <- mOTU_profiles_Mesnage_2023_taxonomy %>% mutate(full_mOTUs_name = rownames(mOTU_profiles_Mesnage_2023_combined)) %>% column_to_rownames(var = "full_mOTUs_name") %>% as.matrix()
+
+Mesnage_2023_metadata <- read_xlsx(here("Metadata","20230912_sample_metadata_anonymised.xlsx"))
+Mesnage_2023_metadata <- Mesnage_2023_metadata %>% drop_na(sample.id) %>% filter(Type == "Stool") %>% as.data.frame()
+rownames(Mesnage_2023_metadata) <- Mesnage_2023_metadata$sample.id
+Mesnage_2023_metadata$Timepoint <- as.factor(Mesnage_2023_metadata$Timepoint)
+Mesnage_2023_metadata$Timepoint <- factor(Mesnage_2023_metadata$Timepoint, levels = c("Before", "After", "FUP_1", "FUP_2"))
+colnames(Mesnage_2023_metadata) <- gsub(" ", "_", colnames(Mesnage_2023_metadata))
+## Add in body weight loss and BP change after intervention. Note that it's fairly annoying that NA values are not encoded as NA in R, but rather as a character NA.
+is.na(Mesnage_2023_metadata) <- Mesnage_2023_metadata == "NA" ## Please double-check this doesn't accidentally hit any other strings with NA in it
+Mesnage_2023_metadata <- Mesnage_2023_metadata %>% relocate(Sex, .after = Type) %>% relocate(Problem, .after = Type) %>% relocate(laxative, .after = Type) ## Now from column Fasting_Days onwards everything is numeric, so let's convert those column classes
+Mesnage_2023_metadata <- Mesnage_2023_metadata %>% mutate_at(vars(Fasting_Days:76), as.numeric)
+rownames(Mesnage_2023_metadata) <- Mesnage_2023_metadata$sample.id
+
+metadata_full_taxonomy_Mesnage_2023_ps <- phyloseq::sample_data(Mesnage_2023_metadata)
+
+class(mOTU_profiles_Mesnage_2023_combined) <- "numeric"
+OTU_Mesnage_2023 <- otu_table(mOTU_profiles_Mesnage_2023_combined, taxa_are_rows = TRUE)
+TAX_Mesnage_2023 <- tax_table(mOTU_profiles_Mesnage_2023_taxonomy)
+
+Mesnage_2023_tax_ps <- phyloseq(OTU_Mesnage_2023, TAX_Mesnage_2023, metadata_full_taxonomy_Mesnage_2023_ps)
+
+## Make a phyloseq object with unassigned counts removed for diversity analyses
+remove_unassigned <- "unassigned"
+Mesnage_2023_tax_ps_unassigned_removed <- Mesnage_2023_tax_ps
+Mesnage_2023_tax_ps_unassigned_removed@otu_table <- Mesnage_2023_tax_ps_unassigned_removed@otu_table[!rownames(Mesnage_2023_tax_ps_unassigned_removed@otu_table) %in% remove_unassigned, ]
+
+## Make rel abundance phyloseq, this should still include the unassigned category for rel abundance calculations!
+Mesnage_2023_tax_ps_rel_abun <- microbiome::transform(Mesnage_2023_tax_ps, "compositional")
+
+## Now remove the "unassigned category"
+Mesnage_2023_tax_ps_rel_abun@otu_table <- Mesnage_2023_tax_ps_rel_abun@otu_table[!rownames(Mesnage_2023_tax_ps_rel_abun@otu_table) %in% remove_unassigned, ]
+Mesnage_2023_tax_ps_rel_abun@tax_table <- Mesnage_2023_tax_ps_rel_abun@tax_table[!rownames(Mesnage_2023_tax_ps_rel_abun@tax_table) %in% remove_unassigned, ]
+```
+
+
+## Load CAZy profiles from Ducarmon_2024
+```{r}
+CAZy_Mesnage_2023 <- read_delim(here("Profiles", "Mesnage_2023_collated.feature.combined_rpkm.txt.gz"))
+CAZy_Mesnage_2023 <- CAZy_Mesnage_2023 %>% filter(feature != "total_reads" & feature != "filtered_reads" & feature != "category") %>% mutate_if(is.numeric , replace_na, replace = 0) %>% column_to_rownames("feature") %>% as.matrix()
+CAZy_Mesnage_2023_otu_table <- otu_table(CAZy_Mesnage_2023, taxa_are_rows = TRUE)
+
+CAZy_Mesnage_2023_ps <- phyloseq(CAZy_Mesnage_2023_otu_table, metadata_full_taxonomy_Mesnage_2023_ps)
+```
+

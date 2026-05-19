@@ -1,0 +1,212 @@
+---
+title: "Differential_Abundance"
+author: "QD"
+date: "2024-01-03"
+output: html_document
+---
+
+## Start with simplest comparisons, for each timepoint control versus fasting box
+```{r}
+Grundler_2024_tax_ps_rel_abun@sam_data$Timepoint <- as.factor(Grundler_2024_tax_ps_rel_abun@sam_data$Timepoint)
+label_intervention <- create.label(meta = sample_data(Grundler_2024_tax_ps_rel_abun),label = "Group", case = "BOX")
+siamcat_intervention <- siamcat(phyloseq = Grundler_2024_tax_ps_rel_abun, label = label_intervention)
+show(siamcat_intervention)
+siamcat_intervention <- filter.features(siamcat_intervention, filter.method = "prevalence",cutoff = 0.1) ## Prevalence (non-zero value) at 5%
+
+assoc.list <- list()
+
+for (d in unique(siamcat_intervention@phyloseq@sam_data$Timepoint)){
+  print(d)
+  meta.train <- subset_samples(siamcat_intervention@phyloseq, Timepoint == d)
+  labels_study <- create.label(meta = sample_data(meta.train), label = "Group", case = "BOX")
+  siamcat_study <- siamcat(phyloseq = meta.train, label = labels_study)
+  siamcat_study <- filter.features(siamcat_study, filter.method = 'prevalence', cutoff = 0.00)
+  # test for associations
+  siamcat_study <- normalize.features(siamcat_study, norm.method = "log.std", norm.param = list(log.n0 = 1e-4, sd.min.q = 0.0)) 
+  intervention_meta <- check.associations(siamcat_study, test = "lm", feature.type = "normalized")
+  
+  # extract the associations and save them in the assoc.list
+  temp <- associations(intervention_meta)
+  temp$OTU <- rownames(temp)
+  assoc.list[[d]] <- temp %>% select(OTU, fc, auc, p.adj) %>% mutate(Timepoint = d)
+}
+# combine all associations
+df.assoc <- bind_rows(assoc.list)
+head(df.assoc)
+```
+
+## Make quantile plots of the significantly different bugs
+```{r}
+significant_any_timepoint <- df.assoc %>% group_by(OTU) %>% filter(any(p.adj < 0.05)) %>% ungroup()
+rel_abun_long_taxonomy <- psmelt(Grundler_2024_tax_ps_rel_abun) %>% filter(OTU %in% unique(significant_any_timepoint$OTU))
+rel_abun_long_taxonomy_quantile_data <- rel_abun_long_taxonomy %>% select(OTU, Abundance, Timepoint, Group) %>% mutate(Abundance = log10(Abundance + 1e-4))
+
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub(".*s__", "s__", rel_abun_long_taxonomy_quantile_data$OTU)
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub("(?<!s__)\\[.*?\\]", "", rel_abun_long_taxonomy_quantile_data$OTU, perl = TRUE)
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub("\\/.*\\|", "|", rel_abun_long_taxonomy_quantile_data$OTU, perl = TRUE)
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub("s__", "", rel_abun_long_taxonomy_quantile_data$OTU)
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub("\\|ext_OTU_v31_", "_e", rel_abun_long_taxonomy_quantile_data$OTU)
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub("\\|ref_OTU_v31_", "_r", rel_abun_long_taxonomy_quantile_data$OTU)
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub("\\|meta_OTU_v31_", "_m", rel_abun_long_taxonomy_quantile_data$OTU)
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub("species incertae sedis", "sp.", rel_abun_long_taxonomy_quantile_data$OTU)
+rel_abun_long_taxonomy_quantile_data$OTU <- gsub("\\b(\\w+)\\s+\\1\\b", "\\1", rel_abun_long_taxonomy_quantile_data$OTU, perl = TRUE) 
+
+baseColors <- c("BOX" = "#c45e5e", "CONTROL" = "#2635a6")
+quantilesP <- c(0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
+quantile_plots_significant_mOTUs <- ggplot(rel_abun_long_taxonomy_quantile_data) +
+  theme_publication() +
+  aes(x = as.factor(Timepoint), y = Abundance) +
+  geom_quantileplot(aes(fill = as.factor(Group)), quantilesP = quantilesP) +
+  scale_fill_quantile(baseColors, quantilesP) +
+  ylab("Relative Abundance (log10)") +
+  xlab("Timepoint") +
+  facet_wrap(~OTU)
+```
+
+
+
+## Now within both arms
+```{r}
+labels_study <- create.label(meta = sample_data(Grundler_2024_tax_ps_rel_abun), label = "Group", case = "BOX")
+siamcat_study <- siamcat(phyloseq = Grundler_2024_tax_ps_rel_abun, label = labels_study)
+siamcat_study <- filter.features(siamcat_study, filter.method = 'prevalence', cutoff = 0.1)
+
+# test for associations
+siamcat_study <- normalize.features(siamcat_study, norm.method = "log.std", norm.param = list(log.n0 = 1e-4, sd.min.q = 0.0)) 
+intervention_meta <- check.associations(siamcat_study, formula = "feat~label+(1|Participant_ID)", test="lm", feature.type = "normalized")
+
+temp <- associations(intervention_meta)
+temp$OTU <- rownames(temp)
+```
+
+## Do it separately per arm and just each timepoint versus the other timepoints
+```{r}
+Box_arm_rel_abundances <- Grundler_2024_tax_ps_rel_abun %>% ps_filter(Group == "BOX")
+siamcat_intervention <- siamcat(phyloseq = Box_arm_rel_abundances)
+show(siamcat_intervention)
+siamcat_intervention <- filter.features(siamcat_intervention, filter.method = "prevalence",cutoff = 0.1) ## Prevalence (non-zero value) at 5%
+
+assoc.list <- list()
+
+unique_combinations <- combn(unique(siamcat_intervention@phyloseq@sam_data$Timepoint), 2)
+
+for (i in seq(ncol(unique_combinations))){
+  d <- unique_combinations[, i]
+  print(d)
+  meta.train <- subset_samples(siamcat_intervention@phyloseq, Timepoint %in% d)
+  # Extract the second entry of the combination
+  second_entry <- d[2]
+  labels_study <- create.label(meta = sample_data(meta.train), label = "Timepoint", case = second_entry)
+  siamcat_study <- siamcat(phyloseq = meta.train, label = labels_study)
+  siamcat_study <- filter.features(siamcat_study, filter.method = 'prevalence', cutoff = 0.00)
+  # test for associations
+  siamcat_study <- normalize.features(siamcat_study, norm.method = "log.std", norm.param = list(log.n0 = 1e-4, sd.min.q = 0.0)) 
+  intervention_meta <- check.associations(siamcat_study, formula = "feat~label", test = "lm", feature.type = "normalized", paired = "Participant_ID")
+  
+  # extract the associations and save them in the assoc.list
+  temp <- associations(intervention_meta)
+  temp$OTU <- rownames(temp)
+  Timepoints_compared <- paste(d[1], d[2], sep = "_")
+  assoc.list[[i]] <- temp %>% select(OTU, fc, auc, p.adj) %>% mutate(Timepoint = Timepoints_compared)
+}
+# combine all associations
+df.assoc <- bind_rows(assoc.list)
+head(df.assoc)
+```
+## Now do the same for the control arm
+```{r}
+control_arm_rel_abundances <- Grundler_2024_tax_ps_rel_abun %>% ps_filter(Group == "CONTROL")
+siamcat_intervention <- siamcat(phyloseq = control_arm_rel_abundances)
+show(siamcat_intervention)
+siamcat_intervention <- filter.features(siamcat_intervention, filter.method = "prevalence",cutoff = 0.1) ## Prevalence (non-zero value) at 5%
+
+assoc.list <- list()
+
+unique_combinations <- combn(unique(siamcat_intervention@phyloseq@sam_data$Timepoint), 2)
+
+for (i in seq(ncol(unique_combinations))){
+  d <- unique_combinations[, i]
+  print(d)
+  meta.train <- subset_samples(siamcat_intervention@phyloseq, Timepoint %in% d)
+  # Extract the second entry of the combination
+  second_entry <- d[2]
+  labels_study <- create.label(meta = sample_data(meta.train), label = "Timepoint", case = second_entry)
+  siamcat_study <- siamcat(phyloseq = meta.train, label = labels_study)
+  siamcat_study <- filter.features(siamcat_study, filter.method = 'prevalence', cutoff = 0.00)
+  # test for associations
+  siamcat_study <- normalize.features(siamcat_study, norm.method = "log.std", norm.param = list(log.n0 = 1e-4, sd.min.q = 0.0)) 
+  intervention_meta <- check.associations(siamcat_study, formula = "feat~label", test = "lm", feature.type = "normalized", paired = "Participant_ID")
+  
+  # extract the associations and save them in the assoc.list
+  temp <- associations(intervention_meta)
+  temp$OTU <- rownames(temp)
+  Timepoints_compared <- paste(d[1], d[2], sep = "_")
+  assoc.list[[i]] <- temp %>% select(OTU, fc, auc, p.adj) %>% mutate(Timepoint = Timepoints_compared)
+}
+# combine all associations
+df.assoc <- bind_rows(assoc.list)
+head(df.assoc)
+```
+
+## Test difference in CAZymes. What is cool here is that at T2, where we expect most changes, the directionality of changes of individual CAZymes is basically identical to those in long-term fasting on ~250kcal/day, just with somewhat smaller effect sizes.
+```{r}
+CAZy_Grundler_2024_ps@sam_data$Timepoint <- as.factor(CAZy_Grundler_2024_ps@sam_data$Timepoint)
+label_intervention <- create.label(meta = sample_data(CAZy_Grundler_2024_ps),label = "Group", case = "BOX")
+siamcat_intervention <- siamcat(phyloseq = CAZy_Grundler_2024_ps, label = label_intervention)
+show(siamcat_intervention)
+siamcat_intervention <- filter.features(siamcat_intervention, filter.method = "prevalence",cutoff = 0.1) ## Prevalence (non-zero value) at 5%
+
+assoc.list <- list()
+
+for (d in unique(siamcat_intervention@phyloseq@sam_data$Timepoint)){
+  print(d)
+  meta.train <- subset_samples(siamcat_intervention@phyloseq, Timepoint == d)
+  labels_study <- create.label(meta = sample_data(meta.train), label = "Group", case = "BOX")
+  siamcat_study <- siamcat(phyloseq = meta.train, label = labels_study)
+  siamcat_study <- filter.features(siamcat_study, filter.method = 'prevalence', cutoff = 0.00)
+  # test for associations
+  siamcat_study <- normalize.features(siamcat_study, norm.method = "log.std", norm.param = list(log.n0 = 0.01, sd.min.q = 0.0)) 
+  intervention_meta <- check.associations(siamcat_study, test = "lm", feature.type = "normalized")
+  
+  # extract the associations and save them in the assoc.list
+  temp <- associations(intervention_meta)
+  temp$cazyme_family <- rownames(temp)
+  assoc.list[[d]] <- temp %>% select(cazyme_family, fc, auc, p.adj) %>% mutate(Timepoint = d)
+}
+# combine all associations
+df.assoc <- bind_rows(assoc.list)
+head(df.assoc)
+```
+## Now test within the fasting box group only, T0 vs T2
+```{r}
+CAZy_Grundler_2024_ps_box_before_after <- CAZy_Grundler_2024_ps %>% ps_filter(Timepoint == "T0" | Timepoint == "T2") %>% ps_filter(Group == "BOX")
+label.Grundler_2024_before_after_cazy_box <- create.label(meta = sample_data(CAZy_Grundler_2024_ps_box_before_after), label='Timepoint', case = "T2")
+siamcat_Grundler_2024_before_after_cazy_box <- siamcat(phyloseq = CAZy_Grundler_2024_ps_box_before_after, label = label.Grundler_2024_before_after_cazy)
+show(siamcat_Grundler_2024_before_after_cazy_box)
+siamcat_Grundler_2024_before_after_cazy_box <- filter.features(siamcat_Grundler_2024_before_after_cazy_box, filter.method = 'prevalence',cutoff = 0.1)
+siamcat_Grundler_2024_before_after_cazy_box <- normalize.features(siamcat_Grundler_2024_before_after_cazy_box, norm.method = "log.std", norm.param = list(log.n0 = 0.01, sd.min.q = 0.0)) 
+
+## Fit a random intercept per patient
+siamcat_Grundler_2024_before_after_cazy_box <- check.associations(siamcat_Grundler_2024_before_after_cazy_box, formula = "feat ~ label + (1|Participant_ID)", test = "lm", feature.type = "normalized")
+
+siamcat_Grundler_2024_before_after_cazy_box_assocations <- associations(siamcat_Grundler_2024_before_after_cazy_box)
+siamcat_Grundler_2024_before_after_cazy_box_assocations$cazyme_fam <- rownames(siamcat_Grundler_2024_before_after_cazy_box_assocations)
+
+bar_plots_Grundler_2024_cazy <- siamcat_Grundler_2024_before_after_cazy_box_assocations %>% mutate(l=case_when(p.adj < 0.05~'*', TRUE~'')) %>% filter(p.adj < 0.05) %>% mutate(cazyme_fam = fct_reorder(cazyme_fam, fc, .desc = TRUE)) %>% mutate(Category=case_when(fc > 0 ~ "After", fc < 0 ~ "Before")) %>% filter(fc < -0.7 | fc > 0.7)
+
+bar_plots_Grundler_2024_cazy <- siamcat_Grundler_2024_before_after_cazy_box_assocations %>% mutate(l=case_when(p.adj < 0.05~'*', TRUE~'')) %>% mutate(cazyme_fam = fct_reorder(cazyme_fam, fc, .desc = TRUE)) %>% mutate(Category=case_when(fc > 0 ~ "After", fc < 0 ~ "Before")) %>% group_by(Category) %>% arrange(Category, desc(abs(fc))) %>% slice_head(n = 20) %>% ungroup()
+
+horiz_bar_plots_before_after_cazy_box <- ggplot(bar_plots_Grundler_2024_cazy)+
+  aes(x = fc, y = cazyme_fam, fill = Category)+
+  geom_bar(stat="identity")+
+  theme_classic()+
+  scale_fill_manual(values=c('#bc3f60', '#366eb2'))+
+  xlab("Generalized fold change")+
+  theme(axis.title.x = element_text(size = 14)) + 
+  theme(axis.text.x = element_text(size=11))+
+  theme(axis.text.y = element_text(size=7.5))+
+  theme(legend.title=element_text(size=16))+
+  theme(legend.text=element_text(size=14))+
+  ylab("")
+```
+

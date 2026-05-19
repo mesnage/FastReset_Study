@@ -1,0 +1,43 @@
+---
+title: "Alpha_Diversity"
+author: "QD"
+date: "2024-01-04"
+output: html_document
+---
+## Calculate Shannon diversity. Can discuss if one wants to rarefy here prior to the calculations.
+```{r}
+alpha_diversities <- estimate_richness(Grundler_2024_tax_ps_unassigned_removed)
+alpha_diversities$CeGaT_ID <- rownames(alpha_diversities)
+meta_alpha_diversities <- alpha_diversities %>% left_join(Grundler_2024_metadata_complete, by = "CeGaT_ID")
+```
+
+## Now make a few plots based on Shannon diversity. Start with before-after comparison
+```{r}
+shannon_df_lmer <- lmer(Shannon ~ Timepoint*Group + (1|Participant_ID), data = meta_alpha_diversities)
+summary(shannon_df_lmer) ## No significant changes
+threshold <- 0.001
+shannon_df_significance <- data.frame(summary(shannon_df_lmer)$coefficients) %>% rownames_to_column("group2") %>% filter(group2 != "(Intercept)") %>% mutate(group2 = gsub("Timepoint", "", group2)) %>% mutate(group1 = "Before") %>% rename("p_value" = 6) %>% select(group2, p_value, group1) %>% mutate(p_value = ifelse(p_value < threshold, format(p_value, scientific = TRUE, digits = 2), sprintf("%.3f", p_value)))
+
+# + #%>% group_by(Participant_ID) %>% filter(n() > 1) %>% ungroup()) +
+before_after_shannon <- ggplot(meta_alpha_diversities %>% filter(Timepoint == "T0" | Timepoint == "T2")) +
+  theme_publication() +
+  aes(x = Timepoint, y = Shannon, fill = Timepoint) +
+  geom_violin(aes(fill = Timepoint), alpha = 0.8) +
+  geom_jitter(aes(col = Timepoint), position = position_jitterdodge(jitter.width = 0.3), alpha = 1) +
+  scale_fill_manual(values=c('#3B6FB6','#D41645')) +
+  scale_color_manual(values=c('#3B6FB6','#D41645')) +
+  stat_compare_means(method = "t.test", paired = TRUE, label.x = 1.5) +
+  ylab("Shannon diversity")
+  
+fup_shannon <- ggplot(meta_alpha_diversities) +
+  theme_publication() +
+  aes(x = Timepoint, y = Shannon, fill = Timepoint) +
+  geom_boxplot(aes(fill = Timepoint), outlier.shape = NA, alpha = 0.8) +
+  geom_jitter(aes(col = Timepoint), position = position_jitterdodge(jitter.width = 0.1), alpha = 0.6) +
+  scale_fill_manual(values=c('#3B6FB6','#D41645','grey','orange')) +
+  scale_color_manual(values=c('#3B6FB6','#D41645','grey','orange')) +
+  ylab("Shannon diversity")
+
+```
+
+

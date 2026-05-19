@@ -1,0 +1,155 @@
+---
+title: "CAZy_GSEA"
+author: "QD"
+date: "2024-05-24"
+output: html_document
+---
+## Load substrate annotations
+```{r}
+completed_substrate_annotations <- read_xlsx("Other_Required_Data/20230607_glycan_annotations_cleaned.xlsx")
+glycan_annotations_final_cleaned <- completed_substrate_annotations %>% select(c(Family:Subfamily,ORIGIN:FUNCTION_AT_DESTINATION_3, Glycan_annotation))
+
+glycan_annotations_final_cleaned_long <- glycan_annotations_final_cleaned %>% separate_rows(ORIGIN,sep=",") %>% separate_rows(FUNCTION_IN_ORIGIN,sep=",") %>% separate_rows(FUNCTION_AT_DESTINATION_1,sep=",") %>% separate_rows(FUNCTION_AT_DESTINATION_2,sep=",") %>% separate_rows(FUNCTION_AT_DESTINATION_3,sep=",")
+glycan_annotations_cleaned <- glycan_annotations_final_cleaned
+```
+
+## Perform GSEA 
+```{r}
+library(fgsea)
+test <- glycan_annotations_final_cleaned_long %>% select(FUNCTION_AT_DESTINATION_1,Subfamily) %>% drop_na() %>% filter(!FUNCTION_AT_DESTINATION_1 == "Unknown") %>% group_by(FUNCTION_AT_DESTINATION_1) %>% distinct() %>% group_by(FUNCTION_AT_DESTINATION_1) ## Unknown is removed as this is a non-informative substrate level.
+test$FUNCTION_AT_DESTINATION_1 <- as.factor(test$FUNCTION_AT_DESTINATION_1)
+test$Subfamily <- gsub("([A-Z])_","\\1",test$Subfamily)
+
+## Now convert into list of pathways with proper format for GSEA testing
+
+pathways_FAD_1 <- list()
+
+for (group in levels(test$FUNCTION_AT_DESTINATION_1)){
+  print(group)
+  tmp_df <- test %>% dplyr::filter(FUNCTION_AT_DESTINATION_1==group)
+  cazymes <- tmp_df %>% select(Subfamily) %>% pull()
+  pathways_FAD_1[group] <- group
+  pathways_FAD_1[[length(pathways_FAD_1)]] <- cazymes
+}
+
+## Now the fold change table. Should also filter out cazymes that have no annotation in the pathways of the respective grouping, as these cannot be included in the GSEA anyway.
+
+results_associations_FAD_1 <- siamcat_Grundler_2024_before_after_cazy_box_assocations %>% filter(cazyme_fam %in% test$Subfamily)
+ranks <- results_associations_FAD_1$fc
+names(ranks) <- results_associations_FAD_1$cazyme_fam
+head(ranks)
+barplot(sort(ranks, decreasing = T))
+
+## Perform the actual testing
+
+set.seed(1000)
+fgseaRes <- fgseaMultilevel(pathways_FAD_1, ranks, minSize=1, maxSize = 500, nproc = 1) ## For some reason the nproc = 1 is necessary for the results to be fully reproducible
+head(fgseaRes[order(padj, -abs(NES)), ], n=10)
+plotEnrichment(pathways_FAD_1[["GAG"]], ranks)
+plotEnrichment(pathways_FAD_1[["DF"]], ranks)
+plotEnrichment(pathways_FAD_1[["Mucin"]], ranks)
+```
+
+## Plotting
+```{r}
+horiz_bar_plots <- ggplot(bar_plots_Grundler_2024_cazy) + # %>% filter(fc > 0.75 | fc < -0.75)
+  theme_publication() +
+  aes(x = fc, y = cazyme_fam, fill = Category) +
+  geom_bar(stat="identity") +
+  #theme_classic() +
+  scale_fill_manual(values=c('#D41645', '#3B6FB6')) +
+  xlab("Generalized fold change") +
+  ylab("")
+
+cazymes_to_display <- siamcat_Grundler_2024_before_after_cazy_box_assocations %>% dplyr::mutate(l=case_when(p.adj < 0.05~'*', TRUE~'')) %>% dplyr::mutate(cazyme_fam = fct_reorder(cazyme_fam,fc, .desc = TRUE))
+
+cazymes_order <- bar_plots_Grundler_2024_cazy %>% arrange(fc)
+
+## This line was added on November 24th 2022 as we use a new glycan annotations table.
+glycan_annotations_final_cleaned_long$Subfamily <- gsub("([A-Z])_","\\1",glycan_annotations_final_cleaned_long$Subfamily)
+
+cazymes_to_display_substrate_annotations <- glycan_annotations_final_cleaned_long %>% filter(Subfamily %in% cazymes_to_display$cazyme_fam)
+unique(cazymes_to_display_substrate_annotations$FUNCTION_AT_DESTINATION_1) ## There is no unknown category, so this will not give any issues converting NA into Unknown
+cazymes_to_display_substrate_annotations$FUNCTION_AT_DESTINATION_1 <- cazymes_to_display_substrate_annotations$FUNCTION_AT_DESTINATION_1 %>% replace_na("Unknown")
+
+## For dietary fiber
+
+DF_annotations <- cazymes_to_display_substrate_annotations %>% group_by(Subfamily) %>% distinct(FUNCTION_AT_DESTINATION_1) %>% dplyr::mutate(DF = case_when(FUNCTION_AT_DESTINATION_1 == "DF" ~ "Yes",TRUE ~ "No"))
+
+DF_annotations_final <- DF_annotations %>% group_by(Subfamily) %>% dplyr::mutate(DF_Final = ifelse(any(DF == "Yes"),TRUE,FALSE)) %>% ungroup() %>% filter(!(DF_Final & DF =="No")) %>% dplyr::mutate(DF_Final = as.factor(as.character(DF_Final))) %>% dplyr::mutate(DF_Final = recode(DF_Final,"TRUE"="Yes","FALSE"="No")) %>% dplyr::mutate(DF_Final = case_when(FUNCTION_AT_DESTINATION_1=="Unknown" ~ "Unknown",TRUE ~ as.character(DF_Final))) %>% dplyr::mutate(substrate = "DF") %>% dplyr::mutate_at(vars(Subfamily), factor) ## Filter so that if a CAZyme has both annotations with yes and no, that only the yes is kept and to no is filtered out. Also need to have something to put on the x-axis for the plotting (the substrate column). Lastly, also need to make sure that there is a distinction between No and Unknown
+
+# arrange(factor(Subfamily, levels = cazymes_to_display$cazyme_fam))
+# %>% dplyr::mutate(Subfamily = reorder(Subfamily, cazymes_to_display$cazyme_fam))
+## %>% arrange(match(Subfamily, bar_plots_Mesnage_2023_cazy$cazyme_fam))
+
+## Have to reorder, the code below induces an NA on the top of the plot which is wrong!! Otherwise it seems to work reasonably well, even if the order is wrong because of the min / max values.
+row_annotations_DF <- ggplot(DF_annotations_final %>% filter(Subfamily %in% cazymes_to_display$cazyme_fam) %>% droplevels() %>% dplyr::mutate(Subfamily = factor(Subfamily, levels = cazymes_to_display$cazyme_fam)) %>% mutate(Subfamily = factor(Subfamily, levels = cazymes_order$cazyme_fam)) %>% drop_na(Subfamily)) +
+  theme_publication() +
+  geom_tile()+
+  aes(x=substrate,y=fct_rev(Subfamily),fill=DF_Final)+
+  scale_fill_manual(values = c("gray94","white", "black"),name="Presence") +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank()) +
+  #theme(axis.title.x = element_text(size = 9)) +
+  #theme(legend.title=element_text(size=16))+
+  #theme(legend.text=element_text(size=14))+
+  theme(legend.position = "none") +
+  #theme(axis.line = element_blank()) +
+  xlab("p-value\n 4.7e-04") + 
+  ylab("")#+
+  #ggtitle("Dietary\n fiber") #+
+  #theme(plot.margin = margin(0, 0, 0, 0))
+  #theme(plot.title = element_text(size = 7, hjust = 0.5))
+
+## For GAGs
+
+GAG_annotations <- cazymes_to_display_substrate_annotations %>% group_by(Subfamily) %>% distinct(FUNCTION_AT_DESTINATION_1) %>% dplyr::mutate(GAG = case_when(FUNCTION_AT_DESTINATION_1 == "GAG" ~ "Yes",TRUE ~ "No"))
+
+GAG_annotations_final <- GAG_annotations %>% group_by(Subfamily) %>% dplyr::mutate(GAG_Final = ifelse(any(GAG == "Yes"),TRUE,FALSE)) %>% ungroup() %>% filter(!(GAG_Final & GAG =="No")) %>% dplyr::mutate(GAG_Final = as.factor(as.character(GAG_Final))) %>% dplyr::mutate(GAG_Final = recode(GAG_Final,"TRUE"="Yes","FALSE"="No")) %>% dplyr::mutate(GAG_Final = case_when(FUNCTION_AT_DESTINATION_1=="Unknown" ~ "Unknown",TRUE ~ as.character(GAG_Final))) %>% dplyr::mutate(substrate = "GAG") %>% dplyr::mutate_at(vars(Subfamily), factor) ## Filter so that if a CAZyme has both annotations with yes and no, that only the yes is kept and to no is filtered out. Also need to have something to put on the x-axis for the plotting (the substrate column)
+
+row_annotations_GAG <- ggplot(GAG_annotations_final %>% filter(Subfamily %in% cazymes_to_display$cazyme_fam) %>% droplevels() %>% dplyr::mutate(Subfamily = factor(Subfamily, levels = cazymes_to_display$cazyme_fam)) %>% mutate(Subfamily = factor(Subfamily, levels = cazymes_order$cazyme_fam)) %>% drop_na(Subfamily)) +
+  geom_tile()+
+  aes(x=substrate,y=fct_rev(Subfamily),fill=GAG_Final)+
+#  scale_fill_manual(values = c("#67a9cf","gray94", "#b2182b")) +
+  scale_fill_manual(values = c("gray94","white", "black"),name="Presence") +
+  theme_publication() +
+  #theme_classic() + 
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank()) +
+  #theme(axis.title.x = element_text(size = 9)) +
+  theme(legend.position = "none") +
+  #theme(axis.line = element_blank()) +
+  xlab("p-value\n 5.7e-05") + 
+  ylab("")#+
+  #ggtitle("Glycosamino\n glycans")#+
+  #theme(plot.title = element_text(size = 7, hjust = 0.5))
+
+## For mucin (but very limited sense with only 2 annotated CAZymes)
+
+Mucin_annotations <- cazymes_to_display_substrate_annotations %>% group_by(Subfamily) %>% distinct(FUNCTION_AT_DESTINATION_1) %>% dplyr::mutate(Mucin = dplyr::case_when(FUNCTION_AT_DESTINATION_1 == "Mucin" ~ "Yes",TRUE ~ "No"))
+
+Mucin_annotations_final <- Mucin_annotations %>% group_by(Subfamily) %>% dplyr::mutate(Mucin_Final = ifelse(any(Mucin == "Yes"),TRUE,FALSE)) %>% ungroup() %>% filter(!(Mucin_Final & Mucin =="No")) %>% dplyr::mutate(Mucin_Final = as.factor(as.character(Mucin_Final))) %>% dplyr::mutate(Mucin_Final = recode(Mucin_Final,"TRUE"="Yes","FALSE"="No")) %>% dplyr::mutate(Mucin_Final = case_when(FUNCTION_AT_DESTINATION_1=="Unknown" ~ "Unknown",TRUE ~ as.character(Mucin_Final))) %>% dplyr::mutate(substrate = "Mucin") %>% dplyr::mutate_at(vars(Subfamily), factor)## Filter so that if a CAZyme has both annotations with yes and no, that only the yes is kept and to no is filtered out. Also need to have something to put on the x-axis for the plotting (the substrate column)
+
+row_annotations_Mucin <- ggplot(Mucin_annotations_final %>% filter(Subfamily %in% cazymes_to_display$cazyme_fam) %>% droplevels() %>% dplyr::mutate(Subfamily = factor(Subfamily, levels = cazymes_to_display$cazyme_fam)) %>% mutate(Subfamily = factor(Subfamily, levels = cazymes_order$cazyme_fam)) %>% drop_na(Subfamily)) +
+  geom_tile()+
+  aes(x=substrate,y=fct_rev(Subfamily),fill=Mucin_Final)+
+  #scale_fill_manual(values = c("#67a9cf","gray94", "#b2182b")) +
+  scale_fill_manual(values = c("gray94","white", "black"),name="Presence") +
+  #theme_classic() + 
+  theme_publication() +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank()) +
+  #theme(axis.title.x = element_text(size = 9)) +
+  theme(legend.position = "none") +
+  #theme(axis.line = element_blank()) +
+  xlab("p-value\n 1.3e-01") + 
+  ylab("")#+
+  #ggtitle("Mucin")#+
+  #theme(plot.title = element_text(size = 7, hjust = 0.5))
+
+library(aplot)
+
+substrate_plot <- horiz_bar_plots %>% insert_right(row_annotations_DF,width=0.08) %>% insert_right(row_annotations_GAG,width=0.08) %>% insert_right(row_annotations_Mucin,width=0.08)
+
+```
+
